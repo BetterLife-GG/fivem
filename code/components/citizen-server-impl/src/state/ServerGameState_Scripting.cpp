@@ -2318,7 +2318,7 @@ static void Init()
 	// Custom Server Natives: Fast Spatial Queries & Authoritative Sync Suite
 	//
 
-	// GET_PLAYERS_IN_RADIUS(float x, float y, float z, float radius, [optional] int routingBucket = -1) -> table
+	// GET_PLAYERS_IN_RADIUS(float x, float y, float z, float radius, [optional] int routingBucket = -1) -> json array string
 	fx::ScriptEngine::RegisterNativeHandler("GET_PLAYERS_IN_RADIUS", [](fx::ScriptContext& context)
 	{
 		float x = context.GetArgument<float>(0);
@@ -2331,7 +2331,7 @@ static void Init()
 
 		if (radius <= 0.0f)
 		{
-			context.SetResult(fx::SerializeObject(playerList));
+			context.SetResult<const char*>(SerializeIntListToJson(playerList));
 			return;
 		}
 
@@ -2378,13 +2378,30 @@ static void Init()
 			}
 		});
 
-		context.SetResult(fx::SerializeObject(playerList));
+		context.SetResult<const char*>(SerializeIntListToJson(playerList));
 	});
 
-	// GET_PLAYERS_IN_SCOPE(int playerNetId, [optional] bool includeSelf = false) -> table
+	// GET_PLAYERS_IN_SCOPE(int playerNetId, [optional] bool includeSelf = false) -> json array string
 	fx::ScriptEngine::RegisterNativeHandler("GET_PLAYERS_IN_SCOPE", [](fx::ScriptContext& context)
 	{
-		int playerNetId = context.GetArgument<int>(0);
+		int playerNetId = 0;
+		if (context.GetArgumentCount() > 0)
+		{
+			uintptr_t rawId = context.GetArgument<uintptr_t>(0);
+			if (rawId < 0x10000)
+			{
+				playerNetId = static_cast<int>(rawId);
+			}
+			else
+			{
+				const char* id = reinterpret_cast<const char*>(rawId);
+				if (id)
+				{
+					playerNetId = atoi(id);
+				}
+			}
+		}
+
 		bool includeSelf = context.GetArgumentCount() > 1 ? context.GetArgument<bool>(1) : false;
 
 		std::vector<int> playerList;
@@ -2408,7 +2425,7 @@ static void Init()
 			}
 		}
 
-		context.SetResult(fx::SerializeObject(playerList));
+		context.SetResult<const char*>(SerializeIntListToJson(playerList));
 	});
 
 	// GET_CLOSEST_PLAYER(float x, float y, float z, float maxRadius, [optional] int routingBucket = -1) -> int
@@ -2475,7 +2492,7 @@ static void Init()
 		context.SetResult(closestPlayer);
 	});
 
-	// GET_VEHICLES_IN_RADIUS(float x, float y, float z, float radius, [optional] int routingBucket = -1) -> table
+	// GET_VEHICLES_IN_RADIUS(float x, float y, float z, float radius, [optional] int routingBucket = -1) -> json array string
 	fx::ScriptEngine::RegisterNativeHandler("GET_VEHICLES_IN_RADIUS", [](fx::ScriptContext& context)
 	{
 		float x = context.GetArgument<float>(0);
@@ -2488,7 +2505,7 @@ static void Init()
 
 		if (radius <= 0.0f)
 		{
-			context.SetResult(fx::SerializeObject(entityList));
+			context.SetResult<const char*>(SerializeIntListToJson(entityList));
 			return;
 		}
 
@@ -2522,7 +2539,7 @@ static void Init()
 			}
 		}
 
-		context.SetResult(fx::SerializeObject(entityList));
+		context.SetResult<const char*>(SerializeIntListToJson(entityList));
 	});
 
 	// GET_CLOSEST_VEHICLE(float x, float y, float z, float maxRadius, [optional] int routingBucket = -1) -> int
@@ -2577,7 +2594,7 @@ static void Init()
 		context.SetResult(closestEntity ? gameState->MakeScriptHandle(closestEntity) : 0);
 	});
 
-	// GET_PEDS_IN_RADIUS(float x, float y, float z, float radius, [optional] int routingBucket = -1) -> table
+	// GET_PEDS_IN_RADIUS(float x, float y, float z, float radius, [optional] int routingBucket = -1) -> json array string
 	fx::ScriptEngine::RegisterNativeHandler("GET_PEDS_IN_RADIUS", [](fx::ScriptContext& context)
 	{
 		float x = context.GetArgument<float>(0);
@@ -2590,7 +2607,7 @@ static void Init()
 
 		if (radius <= 0.0f)
 		{
-			context.SetResult(fx::SerializeObject(entityList));
+			context.SetResult<const char*>(SerializeIntListToJson(entityList));
 			return;
 		}
 
@@ -2624,7 +2641,7 @@ static void Init()
 			}
 		}
 
-		context.SetResult(fx::SerializeObject(entityList));
+		context.SetResult<const char*>(SerializeIntListToJson(entityList));
 	});
 
 	// GET_CLOSEST_PED(float x, float y, float z, float maxRadius, [optional] int routingBucket = -1) -> int
@@ -2679,7 +2696,7 @@ static void Init()
 		context.SetResult(closestEntity ? gameState->MakeScriptHandle(closestEntity) : 0);
 	});
 
-	// GET_OBJECTS_IN_RADIUS(float x, float y, float z, float radius, [optional] int routingBucket = -1) -> table
+	// GET_OBJECTS_IN_RADIUS(float x, float y, float z, float radius, [optional] int routingBucket = -1) -> json array string
 	fx::ScriptEngine::RegisterNativeHandler("GET_OBJECTS_IN_RADIUS", [](fx::ScriptContext& context)
 	{
 		float x = context.GetArgument<float>(0);
@@ -2692,7 +2709,7 @@ static void Init()
 
 		if (radius <= 0.0f)
 		{
-			context.SetResult(fx::SerializeObject(entityList));
+			context.SetResult<const char*>(SerializeIntListToJson(entityList));
 			return;
 		}
 
@@ -2726,7 +2743,7 @@ static void Init()
 			}
 		}
 
-		context.SetResult(fx::SerializeObject(entityList));
+		context.SetResult<const char*>(SerializeIntListToJson(entityList));
 	});
 
 	// GET_CLOSEST_OBJECT(float x, float y, float z, float maxRadius, [optional] int routingBucket = -1) -> int

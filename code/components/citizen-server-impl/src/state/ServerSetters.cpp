@@ -900,6 +900,26 @@ static void ApplyVehicleProperties(sync::NetObjEntityType typeId, const std::sha
 	}
 }
 
+static void ApplyVehicleVisibility(sync::NetObjEntityType typeId, const std::shared_ptr<sync::SyncTreeBase>& tree, bool isVisible)
+{
+	auto nPhys = GetVehicleNode<sync::CPhysicalGameStateDataNode>(typeId, tree);
+	if (nPhys)
+	{
+		nPhys->node.isVisible = isVisible;
+		nPhys->node.flag2 = false;
+		nPhys->node.flag3 = false;
+		nPhys->node.flag4 = false;
+		nPhys->node.has_unk204 = false;
+		nPhys->node.unk204 = 0;
+		nPhys->node.val1 = 0;
+		nPhys->node.unk5 = false;
+		UnparseTo(nPhys->node, nPhys);
+		nPhys->frameIndex = UINT64_MAX;
+		nPhys->ackedPlayers.reset();
+		nPhys->timestamp = msec().count();
+	}
+}
+
 static void ApplyVehicleEntityProperties(const fx::sync::SyncEntityPtr& entity, const json& props, float x, float y, float z)
 {
 	if (!entity) return;
@@ -1190,6 +1210,55 @@ static InitFunction initFunction([]()
 			if (!props.is_null() && !props.empty())
 			{
 				ApplyVehicleProperties(typeId, tree, props);
+			}
+
+			bool hasVisibility = false;
+			bool isVisible = true;
+			auto parseBoolProp = [](const json& val) -> bool
+			{
+				if (val.is_boolean()) return val.get<bool>();
+				if (val.is_number()) return val.get<int>() != 0;
+				if (val.is_string())
+				{
+					std::string s = val.get<std::string>();
+					return (s == "1" || s == "true" || s == "True" || s == "TRUE" || s == "on" || s == "ON");
+				}
+				return false;
+			};
+
+			if (!props.is_null() && !props.empty())
+			{
+				if (props.contains("invisible"))
+				{
+					hasVisibility = true;
+					isVisible = !parseBoolProp(props["invisible"]);
+				}
+				else if (props.contains("isInvisible"))
+				{
+					hasVisibility = true;
+					isVisible = !parseBoolProp(props["isInvisible"]);
+				}
+				else if (props.contains("visible"))
+				{
+					hasVisibility = true;
+					isVisible = parseBoolProp(props["visible"]);
+				}
+				else if (props.contains("isVisible"))
+				{
+					hasVisibility = true;
+					isVisible = parseBoolProp(props["isVisible"]);
+				}
+			}
+
+			if (ctx.GetArgumentCount() > 7)
+			{
+				hasVisibility = true;
+				isVisible = !ctx.GetArgument<bool>(7);
+			}
+
+			if (hasVisibility)
+			{
+				ApplyVehicleVisibility(typeId, tree, isVisible);
 			}
 
 			auto sgs = ref->GetComponent<fx::ServerGameState>();

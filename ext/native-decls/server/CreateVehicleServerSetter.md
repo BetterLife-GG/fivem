@@ -5,7 +5,7 @@ apiset: server
 ## CREATE_VEHICLE_SERVER_SETTER
 
 ```c
-Vehicle CREATE_VEHICLE_SERVER_SETTER(Hash modelHash, char* type, float x, float y, float z, float heading, char* properties);
+Vehicle CREATE_VEHICLE_SERVER_SETTER(Hash modelHash, char* type, float x, float y, float z, float heading, char* properties, BOOL invisible);
 ```
 
 Equivalent to CREATE_VEHICLE, but it uses 'server setter' logic (like the former CREATE_AUTOMOBILE) as a workaround for
@@ -20,7 +20,8 @@ Unlike CREATE_AUTOMOBILE, this supports other vehicle types as well.
 * **y**: Spawn coordinate Y component.
 * **z**: Spawn coordinate Z component.
 * **heading**: Heading to face towards, in degrees.
-* **properties**: Optional JSON string containing vehicle properties and tuning mods.
+* **properties**: Optional JSON string (or Lua table) containing vehicle properties, tuning mods, and visibility flags (`invisible`, `visible`).
+* **invisible**: Optional boolean. When `true`, spawns the vehicle invisible by default (`CPhysicalGameStateDataNode::isVisible = false`).
 
 ## Return value
 A script handle for the vehicle, or 0 if the vehicle failed to be created.

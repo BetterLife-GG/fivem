@@ -5,10 +5,10 @@ apiset: server
 ## GET_PLAYERS_IN_SCOPE
 
 ```c
-object GET_PLAYERS_IN_SCOPE(int playerNetId, BOOL includeSelf);
+char* GET_PLAYERS_IN_SCOPE(int playerNetId, BOOL includeSelf);
 ```
 
-Returns an array of player network IDs that are currently in scope of the specified player.
+Returns a JSON array string (automatically decoded to a Lua table by the runtime wrapper) of player network IDs that are currently in scope of the specified player.
 
 ## Parameters
 * **playerNetId**: The network ID of the target player.

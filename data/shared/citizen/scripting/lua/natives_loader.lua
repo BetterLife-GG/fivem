@@ -1,5 +1,6 @@
 -- global loader bits
 local msgpack = msgpack
+local json = json
 
 local _i, _f, _v, _r, _ri, _rf, _rl, _s, _rv, _ro, _in, _ii, _fi =
 	Citizen.PointerValueInt(), Citizen.PointerValueFloat(), Citizen.PointerValueVector(),
@@ -51,6 +52,7 @@ local nativeEnv = setmetatable({
     _ch = _ch,
     _ts = _ts,
     msgpack = msgpack,
+    json = json,
     rs = rs,
     _i = _i,
     _f = _f,
@@ -68,7 +70,12 @@ local nativeEnv = setmetatable({
     _ii = _ii,
     _fi = _fi
 }, {
-    __index = g
+    __index = function(t, k)
+        if k == 'json' then
+            return rg(g, 'json') or rawget(_G, 'json') or json
+        end
+        return g[k]
+    end
 })
 
 local nilCache = {}
