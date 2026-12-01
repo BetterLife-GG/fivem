@@ -903,7 +903,49 @@ static void ApplyVehicleProperties(sync::NetObjEntityType typeId, const std::sha
 static void ApplyVehicleVisibility(sync::NetObjEntityType typeId, const std::shared_ptr<sync::SyncTreeBase>& tree, bool isVisible)
 {
 	auto nPhys = GetVehicleNode<sync::CPhysicalGameStateDataNode>(typeId, tree);
-	if (nPhys)
+	if (!nPhys)
+	{
+		return;
+	}
+
+	{
+		auto& tpl = sync::GetPhysicalGameStateTemplate();
+		std::lock_guard<std::mutex> lock(tpl.mutex);
+		if (tpl.length > 0 && !tpl.data.empty())
+		{
+			if (nPhys->data.size() < tpl.data.size())
+			{
+				nPhys->data.resize(tpl.data.size());
+			}
+			std::fill(nPhys->data.begin(), nPhys->data.end(), 0);
+			memcpy(nPhys->data.data(), tpl.data.data(), tpl.data.size());
+
+			if (isVisible)
+			{
+				nPhys->data[0] |= 0x80;
+			}
+			else
+			{
+				nPhys->data[0] &= ~0x80;
+			}
+
+			nPhys->length = tpl.length;
+			nPhys->node.isVisible = isVisible;
+			nPhys->node.flag2 = false;
+			nPhys->node.flag3 = false;
+			nPhys->node.flag4 = false;
+			nPhys->node.has_unk204 = false;
+			nPhys->node.unk204 = 0;
+			nPhys->node.val1 = 0;
+			nPhys->node.unk5 = false;
+			nPhys->frameIndex = UINT64_MAX;
+			nPhys->ackedPlayers.reset();
+			nPhys->timestamp = msec().count();
+			return;
+		}
+	}
+
+	if (!::Is2612())
 	{
 		nPhys->node.isVisible = isVisible;
 		nPhys->node.flag2 = false;
@@ -917,6 +959,10 @@ static void ApplyVehicleVisibility(sync::NetObjEntityType typeId, const std::sha
 		nPhys->frameIndex = UINT64_MAX;
 		nPhys->ackedPlayers.reset();
 		nPhys->timestamp = msec().count();
+	}
+	else
+	{
+		trace("ApplyVehicleVisibility: skipping CPhysicalGameStateDataNode override on build >= 2612 (client template not yet captured)\n");
 	}
 }
 

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <mutex>
+#include <vector>
+
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Winvalid-offsetof"
 #endif
@@ -11,6 +14,43 @@ struct CPlayerSectorPosNode;
 struct CSectorPositionDataNode;
 struct CPedSectorPosMapNode;
 struct CPedAttachDataNode;
+struct CPhysicalGameStateDataNode;
+
+struct PhysicalGameStateTemplate
+{
+	std::mutex mutex;
+	uint32_t length = 0;
+	std::vector<uint8_t> data;
+};
+
+inline PhysicalGameStateTemplate& GetPhysicalGameStateTemplate()
+{
+	static PhysicalGameStateTemplate s_tpl;
+	return s_tpl;
+}
+
+inline void RecordPhysicalGameStateTemplate(uint32_t len, const uint8_t* raw, size_t byteSize)
+{
+	// Only capture clean base payloads where flag2 (0x40), flag3 (0x20), flag4 (0x10) are clear.
+	if (len < 4 || len > 256 || !raw || byteSize == 0 || (raw[0] & 0x70) != 0)
+	{
+		return;
+	}
+
+	size_t bytesNeeded = (len + 7) / 8;
+	if (bytesNeeded > byteSize)
+	{
+		return;
+	}
+
+	auto& tpl = GetPhysicalGameStateTemplate();
+	std::lock_guard<std::mutex> lock(tpl.mutex);
+	if (tpl.length == 0 || len < tpl.length || (len == tpl.length && (raw[0] & 0x7F) < (tpl.data[0] & 0x7F)))
+	{
+		tpl.length = len;
+		tpl.data.assign(raw, raw + bytesNeeded);
+	}
+}
 
 template<int Id1, int Id2, int Id3, bool CanSendOnFirst = true>
 struct NodeIds
@@ -405,6 +445,11 @@ struct NodeWrapper : public NodeBase
 			{
 				state.buffer.SetCurrentBit(endBit);
 				node.Parse(state);
+
+				if constexpr (std::is_same_v<TNode, CPhysicalGameStateDataNode>)
+				{
+					RecordPhysicalGameStateTemplate(this->length, this->data.data(), this->data.size());
+				}
 
 				state.buffer.SetCurrentBit(endBit + length);
 			}
