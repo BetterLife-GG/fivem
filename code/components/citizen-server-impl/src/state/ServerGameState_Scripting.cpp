@@ -1650,7 +1650,7 @@ static void Init()
 		auto gameState = instance->GetComponent<fx::ServerGameState>();
 
 		auto [lock, clientData] = gameState->ExternalGetClientData(client);
-		return int(clientData->routingBucket);
+		return clientData ? int(clientData->routingBucket) : 0;
 	}));
 
 	fx::ScriptEngine::RegisterNativeHandler("SET_PLAYER_ROUTING_BUCKET", MakeClientFunction([](fx::ScriptContext& context, const fx::ClientSharedPtr& client)
@@ -1672,6 +1672,10 @@ static void Init()
 				auto gameState = instance->GetComponent<fx::ServerGameState>();
 
 				auto [lock, clientData] = gameState->ExternalGetClientData(client);
+				if (!clientData)
+				{
+					return false;
+				}
 
 				 // store old bucket for event
 				const auto oldBucket = clientData->routingBucket;
@@ -2059,7 +2063,10 @@ static void Init()
 				auto gameState = instance->GetComponent<fx::ServerGameState>();
 
 				auto [lock, clientData] = gameState->ExternalGetClientData(client);
-				clientData->playerCullingRadius = radius * radius;
+				if (clientData)
+				{
+					clientData->playerCullingRadius = radius * radius;
+				}
 			}
 		}
 
@@ -2068,23 +2075,9 @@ static void Init()
 
 	auto setHiddenHandler = [](fx::ScriptContext& context)
 	{
-		uint32_t netId = 0;
-		if (context.GetArgumentCount() > 0)
-		{
-			uintptr_t rawId = context.GetArgument<uintptr_t>(0);
-			if (rawId < 0x10000)
-			{
-				netId = static_cast<uint32_t>(rawId);
-			}
-			else
-			{
-				const char* id = reinterpret_cast<const char*>(rawId);
-				if (id)
-				{
-					netId = atoi(id);
-				}
-			}
-		}
+		uint32_t netId = (context.GetArgumentCount() > 0)
+			? fx::SafeParseClientNetId(context.GetArgument<uintptr_t>(0))
+			: 0;
 
 		bool toggle = false;
 		if (context.GetArgumentCount() > 1)
@@ -2111,23 +2104,9 @@ static void Init()
 
 	auto isHiddenHandler = [](fx::ScriptContext& context)
 	{
-		uint32_t netId = 0;
-		if (context.GetArgumentCount() > 0)
-		{
-			uintptr_t rawId = context.GetArgument<uintptr_t>(0);
-			if (rawId < 0x10000)
-			{
-				netId = static_cast<uint32_t>(rawId);
-			}
-			else
-			{
-				const char* id = reinterpret_cast<const char*>(rawId);
-				if (id)
-				{
-					netId = atoi(id);
-				}
-			}
-		}
+		uint32_t netId = (context.GetArgumentCount() > 0)
+			? fx::SafeParseClientNetId(context.GetArgument<uintptr_t>(0))
+			: 0;
 
 		auto resourceManager = fx::ResourceManager::GetCurrent();
 		auto instance = resourceManager->GetComponent<fx::ServerInstanceBaseRef>()->Get();
@@ -2352,7 +2331,10 @@ static void Init()
 			fx::sync::SyncEntityPtr playerEntity;
 			{
 				auto [lock, data] = gameState->ExternalGetClientData(client);
-				playerEntity = data->playerEntity.lock();
+				if (data)
+				{
+					playerEntity = data->playerEntity.lock();
+				}
 			}
 
 			if (!playerEntity || !playerEntity->syncTree)
@@ -2384,27 +2366,20 @@ static void Init()
 	// GET_PLAYERS_IN_SCOPE(int playerNetId, [optional] bool includeSelf = false) -> json array string
 	fx::ScriptEngine::RegisterNativeHandler("GET_PLAYERS_IN_SCOPE", [](fx::ScriptContext& context)
 	{
-		int playerNetId = 0;
-		if (context.GetArgumentCount() > 0)
-		{
-			uintptr_t rawId = context.GetArgument<uintptr_t>(0);
-			if (rawId < 0x10000)
-			{
-				playerNetId = static_cast<int>(rawId);
-			}
-			else
-			{
-				const char* id = reinterpret_cast<const char*>(rawId);
-				if (id)
-				{
-					playerNetId = atoi(id);
-				}
-			}
-		}
+		uint32_t parsedNetId = (context.GetArgumentCount() > 0)
+			? fx::SafeParseClientNetId(context.GetArgument<uintptr_t>(0))
+			: 0;
+		int playerNetId = static_cast<int>(parsedNetId);
 
 		bool includeSelf = context.GetArgumentCount() > 1 ? context.GetArgument<bool>(1) : false;
 
 		std::vector<int> playerList;
+
+		if (playerNetId <= 0)
+		{
+			context.SetResult<const char*>(SerializeIntListToJson(playerList));
+			return;
+		}
 
 		auto resourceManager = fx::ResourceManager::GetCurrent();
 		auto instance = resourceManager->GetComponent<fx::ServerInstanceBaseRef>()->Get();
@@ -2419,9 +2394,12 @@ static void Init()
 			}
 
 			auto [lock, clientData] = gameState->ExternalGetClientData(client);
-			for (const auto& pair : clientData->playersToSlots)
+			if (clientData)
 			{
-				playerList.push_back(pair.first);
+				for (const auto& pair : clientData->playersToSlots)
+				{
+					playerList.push_back(pair.first);
+				}
 			}
 		}
 
@@ -2461,7 +2439,10 @@ static void Init()
 			fx::sync::SyncEntityPtr playerEntity;
 			{
 				auto [lock, data] = gameState->ExternalGetClientData(client);
-				playerEntity = data->playerEntity.lock();
+				if (data)
+				{
+					playerEntity = data->playerEntity.lock();
+				}
 			}
 
 			if (!playerEntity || !playerEntity->syncTree)
