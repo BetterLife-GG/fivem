@@ -1893,14 +1893,18 @@ void ServerGameState::Tick(fx::ServerInstanceBase* instance)
 
 				if (!cl || (entity->wantsReassign && cl->GetNetId() != client->GetNetId()))
 				{
-					#ifdef STATE_FIVE
+					bool allowReassign = true;
+#ifdef STATE_FIVE
 					if (entity->forcedOwnerNetId != 0 && client->GetNetId() != entity->forcedOwnerNetId)
 					{
-						continue;
+						allowReassign = false;
 					}
 #endif
-					entity->wantsReassign = false;
-					ReassignEntity(entity->handle, client, std::move(_)); // transfer the lock inside
+					if (allowReassign)
+					{
+						entity->wantsReassign = false;
+						ReassignEntity(entity->handle, client, std::move(_)); // transfer the lock inside
+					}
 				}
 			}
 
