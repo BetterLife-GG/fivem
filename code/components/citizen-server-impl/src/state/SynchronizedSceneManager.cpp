@@ -266,8 +266,16 @@ bool SynchronizedSceneManager::StopScene(int sceneId)
 			return false;
 		}
 
-		it->second.isRunning = false;
-		it->second.syncedClientNetIds.clear();
+		for (const auto& p : it->second.participants)
+		{
+			auto eIt = m_entityToScene.find(p.entityHandle);
+			if (eIt != m_entityToScene.end() && eIt->second == sceneId)
+			{
+				m_entityToScene.erase(eIt);
+			}
+		}
+
+		m_scenes.erase(it);
 	}
 
 	SendSceneStopToClients(sceneId);
@@ -441,8 +449,7 @@ void SynchronizedSceneManager::OnEntityDeleted(uint32_t entityHandle)
 
 		if (parts.empty())
 		{
-			sit->second.isRunning = false;
-			sit->second.syncedClientNetIds.clear();
+			m_scenes.erase(sit);
 		}
 	}
 }
@@ -454,6 +461,21 @@ void SynchronizedSceneManager::OnClientDropped(int clientNetId)
 	for (auto& pair : m_scenes)
 	{
 		pair.second.syncedClientNetIds.erase(clientNetId);
+	}
+}
+
+void SynchronizedSceneManager::GetDiagnostics(size_t& outScenes, size_t& outEntityMap, size_t& outParticipants, size_t& outSyncedClients) const
+{
+	std::shared_lock lock(m_mutex);
+	outScenes = m_scenes.size();
+	outEntityMap = m_entityToScene.size();
+	outParticipants = 0;
+	outSyncedClients = 0;
+
+	for (const auto& pair : m_scenes)
+	{
+		outParticipants += pair.second.participants.size();
+		outSyncedClients += pair.second.syncedClientNetIds.size();
 	}
 }
 }

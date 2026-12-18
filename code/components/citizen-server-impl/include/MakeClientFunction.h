@@ -22,7 +22,7 @@ namespace fx
 /// Safely parses a player server netID from raw script argument slot 0.
 /// Accepts positive integer netIDs (1..65535) or readable decimal ASCII string pointers,
 /// returning 0 without dereferencing invalid addresses (e.g. -1, handles >= 0x10000, floats, or poison values).
-inline uint32_t SafeParseClientNetId(uintptr_t rawId)
+inline uint32_t SafeParseClientNetId(uintptr_t rawId, bool allowTempNetId = false)
 {
 	if (rawId == 0 || static_cast<intptr_t>(rawId) <= 0)
 	{
@@ -105,6 +105,10 @@ inline uint32_t SafeParseClientNetId(uintptr_t rawId)
 		ssize_t n = process_vm_readv(selfPid, &localIov, 1, &remoteIov, 1, 0);
 		if (n <= 0)
 		{
+			if (allowTempNetId && copied == 0 && rawId <= 0x00FFFFFFULL)
+			{
+				return static_cast<uint32_t>(rawId);
+			}
 			return 0;
 		}
 
@@ -127,6 +131,10 @@ inline uint32_t SafeParseClientNetId(uintptr_t rawId)
 #endif
 
 	buf[copied] = '\0';
+	if (copied == 0 && allowTempNetId && rawId <= 0x00FFFFFFULL)
+	{
+		return static_cast<uint32_t>(rawId);
+	}
 	if (copied == 0 || static_cast<unsigned char>(buf[0]) < '0' || static_cast<unsigned char>(buf[0]) > '9')
 	{
 		return 0;
@@ -134,7 +142,8 @@ inline uint32_t SafeParseClientNetId(uintptr_t rawId)
 
 	char* endPtr = nullptr;
 	unsigned long parsed = std::strtoul(buf, &endPtr, 10);
-	if (endPtr == buf || *endPtr != '\0' || parsed == 0 || parsed >= 0x10000)
+	const unsigned long maxId = allowTempNetId ? 0xFFFFFFFFUL : 0xFFFFUL;
+	if (endPtr == buf || *endPtr != '\0' || parsed == 0 || parsed > maxId)
 	{
 		return 0;
 	}

@@ -14,6 +14,258 @@
 #include <MakeClientFunction.h>
 #include <MakePlayerEntityFunction.h>
 
+#include <ClientHttpHandler.h>
+#include <ClientRegistry.h>
+#include <GameServerComms.h>
+#include <rapidjson/document.h>
+
+#include <algorithm>
+#include <cctype>
+#include <shared_mutex>
+#include <unordered_set>
+
+namespace
+{
+struct OptionalResourcesConfig
+{
+	std::string raw;
+	std::unordered_set<std::string> exactNames;
+	std::vector<std::string> categoryMarkers;
+};
+
+static std::shared_ptr<ConVar<std::string>> g_optionalResourcesVar;
+static std::shared_mutex g_optionalResourcesMutex;
+static OptionalResourcesConfig g_optionalResourcesCache;
+static constexpr const char* kOptOutDataKey = "bl:optOutOptionalResources";
+
+static std::string NormalizePathForCategoryMatch(std::string path)
+{
+	for (char& ch : path)
+	{
+		if (ch == '\\')
+		{
+			ch = '/';
+		}
+#ifdef _WIN32
+		ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+#endif
+	}
+	return path;
+}
+
+static OptionalResourcesConfig GetOptionalResourcesConfig()
+{
+	const std::string current = g_optionalResourcesVar ? g_optionalResourcesVar->GetValue() : std::string{};
+
+	{
+		std::shared_lock<std::shared_mutex> lock(g_optionalResourcesMutex);
+		if (g_optionalResourcesCache.raw == current)
+		{
+			return g_optionalResourcesCache;
+		}
+	}
+
+	OptionalResourcesConfig parsed;
+	parsed.raw = current;
+
+	size_t i = 0;
+	while (i < current.size())
+	{
+		while (i < current.size() && (current[i] == ',' || current[i] == ';' || std::isspace(static_cast<unsigned char>(current[i]))))
+		{
+			++i;
+		}
+		if (i >= current.size())
+		{
+			break;
+		}
+
+		size_t start = i;
+		while (i < current.size() && current[i] != ',' && current[i] != ';' && !std::isspace(static_cast<unsigned char>(current[i])))
+		{
+			++i;
+		}
+
+		std::string token = current.substr(start, i - start);
+		if (token.size() >= 3 && token.front() == '[' && token.back() == ']')
+		{
+			parsed.categoryMarkers.push_back(NormalizePathForCategoryMatch("/" + token + "/"));
+		}
+		else if (!token.empty())
+		{
+			parsed.exactNames.insert(std::move(token));
+		}
+	}
+
+	std::unique_lock<std::shared_mutex> lock(g_optionalResourcesMutex);
+	g_optionalResourcesCache = parsed;
+	return parsed;
+}
+
+static bool IsOptionalResourceName(const fwRefContainer<fx::ResourceManager>& resman, const std::string& resourceName, const OptionalResourcesConfig& cfg)
+{
+	if (cfg.exactNames.find(resourceName) != cfg.exactNames.end())
+	{
+		return true;
+	}
+
+	if (cfg.categoryMarkers.empty() || !resman.GetRef())
+	{
+		return false;
+	}
+
+	auto resource = resman->GetResource(resourceName, false);
+	if (!resource.GetRef())
+	{
+		return false;
+	}
+
+	const std::string normalizedPath = NormalizePathForCategoryMatch(resource->GetPath() + "/");
+	for (const auto& marker : cfg.categoryMarkers)
+	{
+		if (normalizedPath.find(marker) != std::string::npos)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool IsClientOptedOutOfOptionalResources(const fx::ClientSharedPtr& client)
+{
+	if (!client)
+	{
+		return false;
+	}
+
+	auto data = client->GetData(kOptOutDataKey);
+	if (!data)
+	{
+		return false;
+	}
+
+	try
+	{
+		return fx::AnyCast<bool>(data);
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+
+static fx::ClientSharedPtr ResolveScriptClient(fx::ScriptContext& context)
+{
+	if (context.GetArgumentCount() < 1)
+	{
+		return {};
+	}
+
+	const uint32_t netId = fx::SafeParseClientNetId(context.GetArgument<uintptr_t>(0), true);
+	if (netId == 0)
+	{
+		return {};
+	}
+
+	auto resourceManager = fx::ResourceManager::GetCurrent();
+	auto instance = resourceManager->GetComponent<fx::ServerInstanceBaseRef>()->Get();
+	auto clientRegistry = instance->GetComponent<fx::ClientRegistry>();
+
+	auto client = clientRegistry->GetClientByNetID(netId);
+	if (!client && netId < 2049)
+	{
+		client = clientRegistry->GetClientBySlotID(netId);
+	}
+
+	return client;
+}
+
+static void RegisterOptionalResourcesSupport(fx::ServerInstanceBase* instance)
+{
+	g_optionalResourcesVar = instance->AddVariable<std::string>("sv_optionalResources", ConVar_None, "");
+
+	instance->OnInitialConfiguration.Connect([instance]()
+	{
+		auto methodRegistry = instance->GetComponent<fx::ClientMethodRegistry>();
+		if (!methodRegistry.GetRef())
+		{
+			return;
+		}
+
+		auto clientRegistry = instance->GetComponent<fx::ClientRegistry>();
+		auto resman = instance->GetComponent<fx::ResourceManager>();
+
+		methodRegistry->AddAfterFilter("getConfiguration", [clientRegistry, resman](const rapidjson::Document& data, const std::map<std::string, std::string>& postMap, const fwRefContainer<net::HttpRequest>& request, const fx::ClientMethodRegistry::TCallbackFast& cb)
+		{
+			if (data.IsNull() || !data.IsObject() || postMap.find("resources") != postMap.end())
+			{
+				cb(data);
+				return;
+			}
+
+			const auto cfg = GetOptionalResourcesConfig();
+			if (cfg.exactNames.empty() && cfg.categoryMarkers.empty())
+			{
+				cb(data);
+				return;
+			}
+
+			fx::ClientSharedPtr client;
+			const auto token = request->GetHeader("X-CitizenFX-Token");
+			if (!token.empty())
+			{
+				client = clientRegistry->GetClientByConnectionToken(token);
+			}
+
+			if (!client)
+			{
+				const auto ra = request->GetRemoteAddress();
+				const auto colonPos = ra.find_last_of(':');
+				if (colonPos != std::string::npos)
+				{
+					client = clientRegistry->GetClientByTcpEndPoint(ra.substr(0, colonPos));
+				}
+			}
+
+			if (!IsClientOptedOutOfOptionalResources(client))
+			{
+				cb(data);
+				return;
+			}
+
+			auto resIt = data.FindMember("resources");
+			if (resIt == data.MemberEnd() || !resIt->value.IsArray())
+			{
+				cb(data);
+				return;
+			}
+
+			rapidjson::Document filtered;
+			filtered.CopyFrom(data, filtered.GetAllocator());
+			auto& resourcesArr = filtered["resources"];
+
+			for (auto it = resourcesArr.Begin(); it != resourcesArr.End();)
+			{
+				bool removeEntry = false;
+				if (it->IsObject())
+				{
+					auto nameIt = it->FindMember("name");
+					if (nameIt != it->MemberEnd() && nameIt->value.IsString())
+					{
+						std::string resName(nameIt->value.GetString(), nameIt->value.GetStringLength());
+						removeEntry = IsOptionalResourceName(resman, resName, cfg);
+					}
+				}
+				it = removeEntry ? resourcesArr.Erase(it) : (it + 1);
+			}
+
+			cb(filtered);
+		});
+	});
+}
+}
+
 namespace fx
 {
 void DisownEntityScript(const fx::sync::SyncEntityPtr& entity);
@@ -2208,6 +2460,51 @@ static void Init()
 		return gameState->GetPlayerMaxVelocity(client->GetNetId());
 	}, 0.0f));
 
+	fx::ScriptEngine::RegisterNativeHandler("GET_PLAYER_UDP_ENDPOINT", MakeClientFunction([](fx::ScriptContext& context, const fx::ClientSharedPtr& client) -> const char*
+	{
+		int peerHandle = client->GetPeer();
+		if (peerHandle == 0)
+		{
+			return nullptr;
+		}
+
+		fx::NetPeerStackBuffer stackBuffer;
+		gscomms_get_peer(peerHandle, stackBuffer);
+		auto peer = stackBuffer.GetBase();
+		if (!peer)
+		{
+			return nullptr;
+		}
+
+		net::PeerAddress addr = peer->GetAddress();
+		int family = addr.GetAddressFamily();
+		int port = addr.GetPort();
+
+		static thread_local std::string str;
+		if (family == AF_INET6)
+		{
+			auto bytes = addr.GetHostBytes();
+			bool isV4Mapped = true;
+			for (size_t i = 0; i < 10; ++i)
+			{
+				if (bytes[i] != 0)
+				{
+					isV4Mapped = false;
+					break;
+				}
+			}
+
+			if (isV4Mapped && bytes[10] == 0xFF && bytes[11] == 0xFF)
+			{
+				str = fmt::sprintf("%u.%u.%u.%u:%d", bytes[12], bytes[13], bytes[14], bytes[15], port);
+				return str.c_str();
+			}
+		}
+
+		str = addr.ToString();
+		return str.c_str();
+	}));
+
 	fx::ScriptEngine::RegisterNativeHandler("SET_ENTITY_MAX_VELOCITY", makeEntityFunction([](fx::ScriptContext& context, const fx::sync::SyncEntityPtr& entity)
 	{
 		if (context.GetArgumentCount() > 1)
@@ -3165,111 +3462,6 @@ static void Init()
 	fx::ScriptEngine::RegisterNativeHandler("IS_ENTITY_INVINCIBLE_SERVER", makeEntityFunction([](fx::ScriptContext& context, const fx::sync::SyncEntityPtr& entity)
 	{
 		return entity->isInvincible;
-	}, false));
-
-	// SET_PLAYER_FROZEN_SERVER(playerSrc, toggle) -> bool
-	fx::ScriptEngine::RegisterNativeHandler("SET_PLAYER_FROZEN_SERVER", MakeClientFunction([](fx::ScriptContext& context, const fx::ClientSharedPtr& client)
-	{
-		bool toggle = context.GetArgument<bool>(1);
-		auto resourceManager = fx::ResourceManager::GetCurrent();
-		auto instance = resourceManager->GetComponent<fx::ServerInstanceBaseRef>()->Get();
-		auto gameState = instance->GetComponent<fx::ServerGameState>();
-
-		gameState->SetPlayerFrozen(client->GetNetId(), toggle);
-
-		auto [lock, data] = gameState->ExternalGetClientData(client);
-		if (data)
-		{
-			std::shared_lock _lock(data->playerEntityMutex);
-			auto playerEntity = data->playerEntity.lock();
-			if (playerEntity)
-			{
-				playerEntity->isFrozen = toggle;
-				if (toggle)
-				{
-					if (auto vel = playerEntity->syncTree->GetVelocity())
-					{
-						vel->velX = 0.0f;
-						vel->velY = 0.0f;
-						vel->velZ = 0.0f;
-					}
-
-					float currentPos[3] = { 0.0f, 0.0f, 0.0f };
-					playerEntity->syncTree->GetPosition(currentPos);
-					playerEntity->frozenCoords[0] = currentPos[0];
-					playerEntity->frozenCoords[1] = currentPos[1];
-					playerEntity->frozenCoords[2] = currentPos[2];
-				}
-
-				auto playerPedHandle = gameState->MakeScriptHandle(playerEntity);
-
-				// 1. Invoke FREEZE_ENTITY_POSITION RPC on ped
-				auto freezeHandler = fx::ScriptEngine::GetNativeHandler(HashString("FREEZE_ENTITY_POSITION"));
-				if (freezeHandler)
-				{					fx::ScriptContextBuffer ctxBuf;
-					ctxBuf.Push(playerPedHandle);
-					ctxBuf.Push(toggle);
-					freezeHandler(ctxBuf);
-				}
-
-				// 2. Invoke SET_PLAYER_CONTROL RPC to disable player controls
-				auto controlHandler = fx::ScriptEngine::GetNativeHandler(HashString("SET_PLAYER_CONTROL"));
-				if (controlHandler)
-				{					fx::ScriptContextBuffer ctxBuf;
-					std::string playerStr = std::to_string(client->GetNetId());
-					ctxBuf.Push(playerStr.c_str());
-					ctxBuf.Push(!toggle);
-					ctxBuf.Push(0);
-					controlHandler(ctxBuf);
-				}
-
-				// 3. If in vehicle, freeze the vehicle too
-				if (auto pvd = playerEntity->syncTree->GetPedVehicleData())
-				{					if (pvd->inVehicle && pvd->curVehicle)
-					{						auto vehEntity = gameState->GetEntity(0, pvd->curVehicle);
-						if (vehEntity)
-						{							vehEntity->isFrozen = toggle;
-							if (toggle)
-							{
-								if (auto vel = vehEntity->syncTree->GetVelocity())
-								{
-									vel->velX = 0.0f;
-									vel->velY = 0.0f;
-									vel->velZ = 0.0f;
-								}
-
-								float vehPos[3] = { 0.0f, 0.0f, 0.0f };
-								vehEntity->syncTree->GetPosition(vehPos);
-								vehEntity->frozenCoords[0] = vehPos[0];
-								vehEntity->frozenCoords[1] = vehPos[1];
-								vehEntity->frozenCoords[2] = vehPos[2];
-							}
-
-							auto vehHandle = gameState->MakeScriptHandle(vehEntity);
-							if (freezeHandler)
-							{
-								fx::ScriptContextBuffer vehCtx;
-								vehCtx.Push(vehHandle);
-								vehCtx.Push(toggle);
-								freezeHandler(vehCtx);
-							}
-						}
-					}
-				}
-			}
-		}
-
-		return true;
-	}, false));
-
-	// IS_PLAYER_FROZEN_SERVER(playerSrc) -> bool
-	fx::ScriptEngine::RegisterNativeHandler("IS_PLAYER_FROZEN_SERVER", MakeClientFunction([](fx::ScriptContext& context, const fx::ClientSharedPtr& client)
-	{
-		auto resourceManager = fx::ResourceManager::GetCurrent();
-		auto instance = resourceManager->GetComponent<fx::ServerInstanceBaseRef>()->Get();
-		auto gameState = instance->GetComponent<fx::ServerGameState>();
-
-		return gameState->IsPlayerFrozen(client->GetNetId());
 	}, false));
 
 	// SET_ENTITY_FROZEN_SERVER(entity, toggle) -> bool
@@ -4416,6 +4608,32 @@ static void Init()
 	};
 
 	registerSceneNatives();
+
+	auto setOptionalResourcesHandler = [](fx::ScriptContext& context)
+	{
+		auto client = ResolveScriptClient(context);
+		if (!client || context.GetArgumentCount() < 2)
+		{
+			context.SetResult(false);
+			return;
+		}
+
+		const bool enabled = context.GetArgument<bool>(1);
+		client->SetData(kOptOutDataKey, !enabled);
+		context.SetResult(true);
+	};
+
+	fx::ScriptEngine::RegisterNativeHandler("SET_CLIENT_OPTIONAL_RESOURCES_ENABLED", setOptionalResourcesHandler);
+	fx::ScriptEngine::RegisterNativeHandler(0xc622e6f7, setOptionalResourcesHandler);
+
+	auto getOptionalResourcesHandler = [](fx::ScriptContext& context)
+	{
+		auto client = ResolveScriptClient(context);
+		context.SetResult(!IsClientOptedOutOfOptionalResources(client));
+	};
+
+	fx::ScriptEngine::RegisterNativeHandler("GET_CLIENT_OPTIONAL_RESOURCES_ENABLED", getOptionalResourcesHandler);
+	fx::ScriptEngine::RegisterNativeHandler(0x8deb3cf4, getOptionalResourcesHandler);
 }
 
 static InitFunction initFunction([]()
@@ -4427,6 +4645,7 @@ static InitFunction initFunction([]()
 			return;
 		}
 
+		RegisterOptionalResourcesSupport(instance);
 		Init();
 	},
 	INT32_MIN);

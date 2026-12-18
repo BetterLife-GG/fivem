@@ -3,6 +3,9 @@
 #include <ScriptEngine.h>
 
 #include <state/ServerGameState.h>
+#include <state/ServerMemoryDiagnostics.h>
+#include <state/ServerProfilerGuard.h>
+#include <state/ServerResourceMonitor.h>
 
 #include <optional>
 #include <charconv>
@@ -503,6 +506,14 @@ bool ServerGameState::IsEntityHiddenFromClient(const fx::sync::SyncEntityPtr& en
 		return false;
 	}
 
+	{
+		std::shared_lock _(m_hiddenPlayersMutex);
+		if (m_hiddenPlayers.empty())
+		{
+			return false;
+		}
+	}
+
 	auto entityClient = entity->GetClient();
 	const bool ownsEntity = (client && entityClient && entityClient->GetNetId() == client->GetNetId());
 
@@ -549,23 +560,29 @@ bool ServerGameState::IsEntityHiddenFromClient(const fx::sync::SyncEntityPtr& en
 	return false;
 }
 
-void ServerGameState::SetPlayerFrozen(uint32_t netId, bool frozen)
+static bool HasNonHiddenRelevantClient(const fx::ServerGameState* sgs, const fx::sync::SyncEntityPtr& entity, fx::ClientRegistry* clientRegistry)
 {
-	std::unique_lock _(m_frozenPlayersMutex);
-	if (frozen)
+	if (!entity || !clientRegistry)
 	{
-		m_frozenPlayers.insert(netId);
+		return false;
 	}
-	else
-	{
-		m_frozenPlayers.erase(netId);
-	}
-}
 
-bool ServerGameState::IsPlayerFrozen(uint32_t netId) const
-{
-	std::shared_lock _(m_frozenPlayersMutex);
-	return m_frozenPlayers.find(netId) != m_frozenPlayers.end();
+	decltype(entity->relevantTo) relevantCopy;
+	{
+		std::shared_lock _(entity->guidMutex);
+		relevantCopy = entity->relevantTo;
+	}
+
+	for (auto bit = relevantCopy.find_last(); bit != decltype(relevantCopy)::kSize; bit = relevantCopy.find_prev(bit))
+	{
+		auto tgtClient = clientRegistry->GetClientBySlotID(bit);
+		if (tgtClient && !sgs->IsPlayerHiddenFromOthers(tgtClient->GetNetId()))
+		{
+			return true;
+		}
+	}
+
+	return false;
 }
 
 void ServerGameState::SetPlayerInvincible(uint32_t netId, bool invincible)
@@ -760,6 +777,100 @@ void ServerGameState::ForAllEntities(const std::function<void(sync::Entity*)>& c
 	{
 		EntityImpl ent(entity, this);
 		cb(&ent);
+	}
+}
+
+void ServerGameState::CollectMemoryDiagnostics(OneSyncMemoryStats& outStats) const
+{
+	{
+		std::shared_lock _(m_entityListMutex);
+		outStats.totalEntities = m_entityList.size();
+
+		for (const auto& entity : m_entityList)
+		{
+			if (!entity)
+			{
+				continue;
+			}
+
+			if (entity->deleting)
+			{
+				outStats.deletingEntities++;
+			}
+
+			if (entity->orphanMode == sync::EntityOrphanMode::KeepEntity)
+			{
+				outStats.keepEntities++;
+			}
+			else if (entity->orphanMode == sync::EntityOrphanMode::PreventClientDelete)
+			{
+				outStats.preventDeleteEntities++;
+			}
+
+			if (entity->IsOwnedByScript())
+			{
+				outStats.scriptOwnedEntities++;
+			}
+
+			if (entity->HasStateBag())
+			{
+				outStats.entitiesWithStateBag++;
+			}
+
+			outStats.entitiesByType[TypeToString(entity->type)]++;
+		}
+	}
+
+	if (m_instance)
+	{
+		auto creg = m_instance->GetComponent<fx::ClientRegistry>();
+		if (creg.GetRef())
+		{
+			creg->ForAllClients([&](const fx::ClientSharedPtr& client)
+			{
+				if (!client)
+				{
+					return;
+				}
+
+				outStats.clientCount++;
+				if (auto data = client->GetSyncData())
+				{
+					std::unique_lock<std::mutex> lock(data->selfMutex);
+					outStats.totalSyncedEntities += data->syncedEntities.size();
+					outStats.totalEntitiesToDestroy += data->entitiesToDestroy.size();
+					outStats.totalPendingCreates += data->pendingCreates.size();
+					outStats.totalFrameStates += data->frameStates.size();
+					outStats.totalClientObjectIds += data->objectIds.size();
+				}
+			});
+		}
+	}
+
+	{
+		std::shared_lock _(m_hiddenPlayersMutex);
+		outStats.hiddenPlayers = m_hiddenPlayers.size();
+	}
+	{
+		std::shared_lock _(m_invinciblePlayersMutex);
+		outStats.invinciblePlayers = m_invinciblePlayers.size();
+	}
+	{
+		std::shared_lock _(m_playerMaxVelocityMutex);
+		outStats.playerMaxVelocityEntries = m_playerMaxVelocity.size();
+	}
+	{
+		std::shared_lock _(m_speedExceededMutex);
+		outStats.speedExceededEntries = m_speedExceededTime.size();
+	}
+
+	if (m_sceneManager.GetRef())
+	{
+		m_sceneManager->GetDiagnostics(
+			outStats.sceneCount,
+			outStats.sceneEntityMappings,
+			outStats.sceneParticipants,
+			outStats.sceneSyncedClients);
 	}
 }
 
@@ -1203,7 +1314,7 @@ void ServerGameState::Tick(fx::ServerInstanceBase* instance)
 
 #ifdef STATE_FIVE
 			// Clean up orphan attached entities whose parent no longer exists
-			if (entity->syncTree && !entity->deleting)
+			if (entity->type != sync::NetObjEntityType::Player && entity->syncTree && !entity->deleting)
 			{
 				if (auto attachment = entity->syncTree->GetAttachment())
 				{
@@ -1454,6 +1565,13 @@ void ServerGameState::Tick(fx::ServerInstanceBase* instance)
 				}
 			}
 
+#ifdef STATE_FIVE
+			if (isRelevant && IsEntityHiddenFromClient(entity, client))
+			{
+				isRelevant = false;
+			}
+#endif
+
 
 			// if we own this entity, we need to assign as relevant.
 			// -> even if not client-script, as if it isn't, we'll end up stuck without migrating it
@@ -1463,6 +1581,16 @@ void ServerGameState::Tick(fx::ServerInstanceBase* instance)
 				if (isRelevant)
 				{
 					entity->wantsReassign = false;
+#ifdef STATE_FIVE
+					if (entity->type == sync::NetObjEntityType::Object &&
+						!entity->deleting &&
+						entity->forcedOwnerNetId != client->GetNetId() &&
+						IsPlayerHiddenFromOthers(client->GetNetId()) &&
+						HasNonHiddenRelevantClient(this, entity, creg.GetRef()))
+					{
+						entity->wantsReassign = true;
+					}
+#endif
 				}
 
 				// we want to reassign to someone else ASAP
@@ -1896,6 +2024,12 @@ void ServerGameState::Tick(fx::ServerInstanceBase* instance)
 					bool allowReassign = true;
 #ifdef STATE_FIVE
 					if (entity->forcedOwnerNetId != 0 && client->GetNetId() != entity->forcedOwnerNetId)
+					{
+						allowReassign = false;
+					}
+					else if (entity->forcedOwnerNetId != client->GetNetId() &&
+						IsPlayerHiddenFromOthers(client->GetNetId()) &&
+						HasNonHiddenRelevantClient(this, entity, clientRegistry.GetRef()))
 					{
 						allowReassign = false;
 					}
@@ -2670,6 +2804,47 @@ void ServerGameState::UpdateWorldGrid(fx::ServerInstanceBase* instance)
 
 		auto data = GetClientDataUnlocked(this, client);
 
+#ifdef STATE_FIVE
+		if (IsPlayerHiddenFromOthers(client->GetNetId()))
+		{
+			data->worldGridCooldown.clear();
+
+			decltype(m_worldGrids)::iterator gridRef;
+			{
+				std::shared_lock s(m_worldGridsMutex);
+				gridRef = m_worldGrids.find(data->routingBucket);
+			}
+
+			if (gridRef != m_worldGrids.end() && gridRef->second)
+			{
+				auto& grid = gridRef->second;
+				auto netID = client->GetNetId();
+				WorldGridState* gridState = &grid->state[slotID];
+
+				for (auto& entry : gridState->entries)
+				{
+					if (entry.netID != 0xFFFF)
+					{
+						if (entry.sectorX < std::size(grid->accel.netIDs) &&
+							entry.sectorY < std::size(grid->accel.netIDs[0]) &&
+							grid->accel.netIDs[entry.sectorX][entry.sectorY] == netID)
+						{
+							grid->accel.netIDs[entry.sectorX][entry.sectorY] = 0xFFFF;
+						}
+
+						entry.sectorX = 0;
+						entry.sectorY = 0;
+						entry.netID = 0xFFFF;
+
+						SendWorldGrid(&entry, client);
+					}
+				}
+			}
+
+			return;
+		}
+#endif
+
 		sync::SyncEntityPtr playerEntity;
 		{
 			std::shared_lock _lock(data->playerEntityMutex);
@@ -3129,6 +3304,7 @@ bool ServerGameState::MoveEntityToCandidate(const fx::sync::SyncEntityPtr& entit
 		};
 
 		eastl::fixed_set<std::tuple<float, fx::ClientSharedPtr>, MAX_CLIENTS> candidates;
+		eastl::fixed_set<std::tuple<float, fx::ClientSharedPtr>, MAX_CLIENTS> fallbackCandidates;
 
 		uint32_t eh = entity->handle;
 		auto candidateSet = entity->relevantTo;
@@ -3164,6 +3340,17 @@ bool ServerGameState::MoveEntityToCandidate(const fx::sync::SyncEntityPtr& entit
 					}
 				}
 
+#ifdef STATE_FIVE
+				if (IsPlayerHiddenFromOthers(tgtClient->GetNetId()))
+				{
+					if (fallbackCandidates.size() < maxCandidates)
+					{
+						fallbackCandidates.emplace(distance, tgtClient);
+					}
+					continue;
+				}
+#endif
+
 				candidates.emplace(distance, tgtClient);
 
 				if (candidates.size() >= maxCandidates)
@@ -3173,7 +3360,9 @@ bool ServerGameState::MoveEntityToCandidate(const fx::sync::SyncEntityPtr& entit
 			}
 		}
 
-		if (candidates.empty()) // no candidate?
+		auto& chosenCandidates = !candidates.empty() ? candidates : fallbackCandidates;
+
+		if (chosenCandidates.empty()) // no candidate?
 		{
 			if (entity->ShouldServerKeepEntity())
 			{
@@ -3187,7 +3376,7 @@ bool ServerGameState::MoveEntityToCandidate(const fx::sync::SyncEntityPtr& entit
 		}
 		else
 		{
-			auto& candidate = *candidates.begin();
+			auto& candidate = *chosenCandidates.begin();
 
 			GS_LOG("reassigning entity %d from %s to %s\n", entity->handle, client ? client->GetName() : "", std::get<1>(candidate)->GetName());
 
@@ -3469,6 +3658,17 @@ void ServerGameState::ProcessCloneTakeover(const fx::ClientSharedPtr& client, rl
 		{
 			auto entityClient = entity->GetClient();
 
+#ifdef STATE_FIVE
+			if (entity->type == sync::NetObjEntityType::Object &&
+				entity->forcedOwnerNetId != tgtCl->GetNetId() &&
+				IsPlayerHiddenFromOthers(tgtCl->GetNetId()) &&
+				entityClient &&
+				!IsPlayerHiddenFromOthers(entityClient->GetNetId()))
+			{
+				return;
+			}
+#endif
+
 			if (entityClient && entityClient->GetNetId() == tgtCl->GetNetId())
 			{
 				return;
@@ -3562,7 +3762,7 @@ void ServerGameState::RemoveClone(const fx::ClientSharedPtr& client, uint16_t ob
 			uint16_t parentObjId = objectId & 0x1FFF;
 			for (const auto& child : m_entityList)
 			{
-				if (!child || child == entityRef || child->deleting)
+				if (!child || child == entityRef || child->deleting || child->type == sync::NetObjEntityType::Player)
 				{
 					continue;
 				}
@@ -3613,6 +3813,26 @@ void ServerGameState::FinalizeClone(const fx::ClientSharedPtr& client, const fx:
 				{
 					std::unique_lock entitiesByIdLock(m_entitiesByIdMutex);
 					m_entitiesById[objectId].reset();
+				}
+
+				if (entityRef->type == sync::NetObjEntityType::Player)
+				{
+					fx::ClientSharedPtr owner = entityRef->GetClient();
+					if (!owner)
+					{
+						owner = entityRef->GetFirstOwner();
+					}
+
+					if (owner)
+					{
+						auto data = GetClientDataUnlocked(this, owner);
+						std::unique_lock _lock(data->playerEntityMutex);
+						if (data->playerEntity.lock() == entityRef)
+						{
+							data->playerEntity.reset();
+							owner->SetData("playerEntity", uint32_t(0));
+						}
+					}
 				}
 
 				bool stolen = false;
@@ -4014,10 +4234,6 @@ bool ServerGameState::ProcessClonePacket(const fx::ClientSharedPtr& client, rl::
 				}
 
 				bool isFrozen = entity->isFrozen;
-				if (!isFrozen && client)
-				{
-					isFrozen = IsPlayerFrozen(client->GetNetId());
-				}
 
 				if (isFrozen)
 				{
@@ -4118,7 +4334,7 @@ bool ServerGameState::ProcessClonePacket(const fx::ClientSharedPtr& client, rl::
 			sync::SyncEntityPtr playerEntity = data->playerEntity.lock();
 
 			// Prevent clients from creating multiple CNetObjPlayer entities
-			if (createdHere && playerEntity)
+			if (createdHere && playerEntity && !playerEntity->deleting && !playerEntity->finalizing)
 			{
 				GS_LOG("%s: client %d %s tried to create duplicate player entity %d, but already has player entity %d. Rejecting!\n",
 					__func__,
@@ -5413,11 +5629,6 @@ void ServerGameState::AttachToObject(fx::ServerInstanceBase* instance)
 			if (m_sceneManager.GetRef())
 			{
 				m_sceneManager->OnClientDropped(client->GetNetId());
-			}
-
-			{
-				std::unique_lock _f(m_frozenPlayersMutex);
-				m_frozenPlayers.erase(client->GetNetId());
 			}
 
 			{
@@ -6895,13 +7106,51 @@ public:
 	{
 		const auto clientNetId = client->GetNetId();
 
-		const auto passedValidation = std::all_of(pedEntities.begin(), pedEntities.end(), [&sgs, clientNetId](const auto& pedEntity)
+		struct RejectedEntityInfo
 		{
-			return SanitizeEntity<PedEntityData>(sgs, pedEntity, clientNetId);
-		}) && std::all_of(nonPedEntities.begin(), nonPedEntities.end(), [&sgs, clientNetId](const auto& nonPedEntity)
+			uint16_t objectId = 0;
+			std::string typeName;
+			uint32_t modelHash = 0;
+			uint32_t scriptHash = 0;
+			uint32_t ownerNetId = 0;
+			std::string ownerName;
+		};
+
+		std::vector<RejectedEntityInfo> rejected;
+
+		auto checkList = [&](const auto& list)
 		{
-			return SanitizeEntity<NonPedEntityData>(sgs, nonPedEntity, clientNetId);
-		});
+			for (const auto& entry : list)
+			{
+				if (!SanitizeEntity(sgs, entry, clientNetId))
+				{
+					RejectedEntityInfo info;
+					info.objectId = entry.objectId;
+
+					if (auto entity = sgs->GetEntity(0, entry.objectId))
+					{
+						info.typeName = fx::TypeToString(entity->type);
+						info.scriptHash = entity->GetScriptHash();
+						if (entity->syncTree)
+						{
+							entity->syncTree->GetModelHash(&info.modelHash);
+						}
+						if (auto owner = entity->GetClient())
+						{
+							info.ownerNetId = owner->GetNetId();
+							info.ownerName = owner->GetName();
+						}
+					}
+
+					rejected.push_back(std::move(info));
+				}
+			}
+		};
+
+		checkList(pedEntities);
+		checkList(nonPedEntities);
+
+		const bool passedValidation = rejected.empty();
 
 		if (!passedValidation)
 		{
@@ -6911,11 +7160,78 @@ public:
 
 			if ((now - lastWarn) > std::chrono::seconds{ 120 })
 			{
-				console::PrintWarning("sync", "A client (netID %d) tried to use NetworkStartSynchronisedScene, but it was rejected.\n"
-					"Synchronized Scenes that include remotely owned entities need to be allowlisted. To fix this, use \"SetEntityRemoteSyncedScenesAllowed(entityId, true)\".\n",
-					client->GetNetId());
-
 				lastWarn = now;
+
+				std::string callerName = client->GetName();
+				uint32_t dictHash = animDictHash;
+				float posX = scenePosX;
+				float posY = scenePosY;
+				float posZ = scenePosZ;
+				auto* instance = sgs->GetServerInstance();
+
+				gscomms_execute_callback_on_main_thread([instance, callerName = std::move(callerName), clientNetId, dictHash, posX, posY, posZ, rejected = std::move(rejected)]()
+				{
+					auto resman = instance ? instance->GetComponent<fx::ResourceManager>() : fwRefContainer<fx::ResourceManager>{};
+
+					auto resolveScriptName = [&resman](uint32_t scriptHash) -> std::string
+					{
+						if (scriptHash == 0 || !resman.GetRef())
+						{
+							return {};
+						}
+
+						std::string found;
+						resman->ForAllResources([scriptHash, &found](const fwRefContainer<fx::Resource>& resource)
+						{
+							if (!found.empty() || !resource.GetRef())
+							{
+								return;
+							}
+
+							std::string subName = resource->GetName();
+							if (subName.length() > 63)
+							{
+								subName = subName.substr(0, 63);
+							}
+
+							if (HashString(subName.c_str()) == scriptHash)
+							{
+								found = resource->GetName();
+							}
+						});
+
+						return found;
+					};
+
+					std::string details;
+					for (size_t i = 0; i < rejected.size(); ++i)
+					{
+						const auto& r = rejected[i];
+						std::string scriptName = resolveScriptName(r.scriptHash);
+						if (scriptName.empty())
+						{
+							scriptName = r.scriptHash ? fmt::sprintf("0x%08X", r.scriptHash) : "none";
+						}
+
+						if (i > 0)
+						{
+							details += "; ";
+						}
+
+						details += fmt::sprintf("netId=%u type=%s model=0x%08X owner='%s' (netID %u) entityScript='%s'",
+							r.objectId,
+							r.typeName.empty() ? "unknown" : r.typeName,
+							r.modelHash,
+							r.ownerName,
+							r.ownerNetId,
+							scriptName);
+					}
+
+					console::PrintWarning("sync", "A client '%s' (netID %u) tried to use NetworkStartSynchronisedScene, but it was rejected.\n"
+						"Scene: animDict=0x%08X coords=(%.2f, %.2f, %.2f) | Rejected: [%s]\n"
+						"Synchronized Scenes that include remotely owned entities need to be allowlisted. To fix this, use \"SetEntityRemoteSyncedScenesAllowed(entityId, true)\".\n",
+						callerName, clientNetId, dictHash, posX, posY, posZ, details);
+				});
 			}
 		}
 
@@ -8233,16 +8549,6 @@ inline bool RequestControlHandler(fx::ServerGameState* sgs, const fx::ClientShar
 		}
 	}
 
-	// If the entity's current owner is hidden, ALWAYS allow valid clients to take control!
-	if (auto currentOwner = entity->GetClient())
-	{
-		if (sgs->IsPlayerHiddenFromOthers(currentOwner->GetNetId()))
-		{
-			return true;
-		}
-	}
-
-
 	// if the entity has a forced owner and the sender is not that owner, reject
 	if (entity->forcedOwnerNetId != 0 && client->GetNetId() != entity->forcedOwnerNetId)
 	{
@@ -8251,6 +8557,33 @@ inline bool RequestControlHandler(fx::ServerGameState* sgs, const fx::ClientShar
 			*reason = "Entity has a forced owner";
 		}
 		return false;
+	}
+
+	// Prevent hidden players from stealing control of an Object owned by a non-hidden player
+	if (entity->type == sync::NetObjEntityType::Object &&
+		entity->forcedOwnerNetId != client->GetNetId() &&
+		sgs->IsPlayerHiddenFromOthers(client->GetNetId()))
+	{
+		if (auto currentOwner = entity->GetClient())
+		{
+			if (!sgs->IsPlayerHiddenFromOthers(currentOwner->GetNetId()))
+			{
+				if (reason)
+				{
+					*reason = "Hidden player cannot steal object control";
+				}
+				return false;
+			}
+		}
+	}
+
+	// If the entity's current owner is hidden, ALWAYS allow valid clients to take control!
+	if (auto currentOwner = entity->GetClient())
+	{
+		if (sgs->IsPlayerHiddenFromOthers(currentOwner->GetNetId()))
+		{
+			return true;
+		}
 	}
 
 	// if the entity is set to ignore the policy, allow
@@ -8941,6 +9274,15 @@ static InitFunction initFunction([]()
 		fwRefContainer<fx::ServerGameState> sgs = new fx::ServerGameState();
 		instance->SetComponent(sgs);
 		instance->SetComponent<fx::ServerGameStatePublic>(sgs);
+
+		fwRefContainer<fx::ServerMemoryDiagnostics> memDiag = new fx::ServerMemoryDiagnostics();
+		instance->SetComponent(memDiag);
+
+		fwRefContainer<fx::ServerProfilerGuard> profGuard = new fx::ServerProfilerGuard();
+		instance->SetComponent(profGuard);
+
+		fwRefContainer<fx::ServerResourceMonitor> resMon = new fx::ServerResourceMonitor();
+		instance->SetComponent(resMon);
 
 		instance->GetComponent<fx::GameServer>()->OnSyncTick.Connect([=]()
 		{

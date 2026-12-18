@@ -4,6 +4,11 @@
 
 #include <state/ServerGameStatePublic.h>
 
+namespace fx
+{
+struct OneSyncMemoryStats;
+}
+
 static constexpr const size_t kGamePlayerCap =
 #ifdef STATE_FIVE
 128
@@ -1584,9 +1589,6 @@ public:
 	bool IsPlayerHiddenFromOthers(uint32_t netId) const;
 	bool IsEntityHiddenFromClient(const fx::sync::SyncEntityPtr& entity, const fx::ClientSharedPtr& client) const;
 
-	void SetPlayerFrozen(uint32_t netId, bool frozen);
-	bool IsPlayerFrozen(uint32_t netId) const;
-
 	void SetPlayerInvincible(uint32_t netId, bool invincible);
 	bool IsPlayerInvincible(uint32_t netId) const;
 
@@ -1596,6 +1598,8 @@ public:
 	std::tuple<std::unique_lock<std::mutex>, std::shared_ptr<GameStateClientData>> ExternalGetClientData(const fx::ClientSharedPtr& client);
 
 	void ForAllEntities(const std::function<void(sync::Entity*)>& cb);
+
+	void CollectMemoryDiagnostics(OneSyncMemoryStats& outStats) const;
 
 	inline auto GetServerInstance() const
 	{
@@ -1791,7 +1795,7 @@ public:
 	std::shared_mutex m_entitiesByIdMutex;
 	std::vector<sync::SyncEntityWeakPtr> m_entitiesById;
 
-	std::shared_mutex m_entityListMutex;
+	mutable std::shared_mutex m_entityListMutex;
 	std::set<fx::sync::SyncEntityPtr> m_entityList;
 
 	EntityLockdownMode m_entityLockdownMode;
@@ -1804,9 +1808,6 @@ public:
 
 	mutable std::shared_mutex m_hiddenPlayersMutex;
 	std::unordered_set<uint32_t> m_hiddenPlayers;
-
-	mutable std::shared_mutex m_frozenPlayersMutex;
-	std::unordered_set<uint32_t> m_frozenPlayers;
 
 	mutable std::shared_mutex m_invinciblePlayersMutex;
 	std::unordered_set<uint32_t> m_invinciblePlayers;

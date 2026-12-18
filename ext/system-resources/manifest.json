@@ -1,7 +1,7 @@
 {
   "monitor": {
-    "url": "https://github.com/BetterLife-GG/txAdmin/releases/download/v8.1.3/monitor.zip",
-    "version": "8.1.3",
-    "sha256": "e0c1c23dcf7239a18935f58d9421eb49025aafb36f51f802b65cb34d53fc25de"
+    "url": "https://github.com/BetterLife-GG/txAdmin/releases/download/v8.2.0/monitor.zip",
+    "version": "8.2.0",
+    "sha256": "a449a895b00f662ad111d976ace82ece5fe3d15cf473e808ecf16af2b0deaacf"
   }
 }

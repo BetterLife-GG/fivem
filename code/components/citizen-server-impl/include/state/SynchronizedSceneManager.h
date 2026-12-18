@@ -90,7 +90,7 @@ class SynchronizedSceneManager : public fwRefCountable, public fx::IAttached<fx:
 {
 private:
 	fx::ServerInstanceBase* m_instance = nullptr;
-	std::shared_mutex m_mutex;
+	mutable std::shared_mutex m_mutex;
 	int m_nextSceneId = 1;
 
 	std::unordered_map<int, ServerSyncedScene> m_scenes;
@@ -123,6 +123,7 @@ public:
 	void OnEntityOutOfScopeForClient(uint32_t entityHandle, const fx::ClientSharedPtr& client);
 	void OnEntityDeleted(uint32_t entityHandle);
 	void OnClientDropped(int clientNetId);
+	void GetDiagnostics(size_t& outScenes, size_t& outEntityMap, size_t& outParticipants, size_t& outSyncedClients) const;
 };
 }
 
